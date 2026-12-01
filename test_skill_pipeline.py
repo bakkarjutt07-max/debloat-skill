@@ -206,6 +206,43 @@ class TestSkillPipeline(unittest.TestCase):
         for target in sp.DEFAULT_TARGETS:
             self.assertTrue((self.root / target).exists(), f"Missing synced target: {target}")
 
+    # 9. Synonym deduplication (API keys + credentials -> merged)
+    def test_distill_merges_synonym_rules(self) -> None:
+        self._write(
+            "skills/sec1.md",
+            "- Never commit API keys to the repository.\n",
+        )
+        self._write(
+            "skills/sec2.md",
+            "- Never commit credentials to the repo.\n",
+        )
+        res = sp.run_distill(self.skills_dir, out_dir=self.out_dir, threshold=0.55)
+        self.assertEqual(res["raw_rules"], 2)
+        self.assertEqual(res["distilled_rules"], 1)
+        self.assertEqual(res["merged_clusters"], 1)
+        self.assertEqual(res["conflicts"], 0)
+
+    # 10. Value-conflict preservation (2-space vs 4-space -> kept separate as a conflict)
+    def test_lint_and_distill_preserve_value_conflict(self) -> None:
+        self._write(
+            "skills/style_a.md",
+            "- Always format code with 2-space indentation.\n",
+        )
+        self._write(
+            "skills/style_b.md",
+            "- Always format code with 4-space indentation.\n",
+        )
+        lint_res = sp.run_lint(self.skills_dir, root_dir=self.root, out_dir=self.out_dir)
+        self.assertEqual(len(lint_res["conflicts"]), 1)  # type: ignore[arg-type]
+
+        distill_res = sp.run_distill(self.skills_dir, out_dir=self.out_dir, threshold=0.55)
+        self.assertEqual(distill_res["conflicts"], 1)
+        self.assertEqual(distill_res["merged_clusters"], 0)
+        distilled_skill = (self.out_dir / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("## Unresolved Rule Conflicts (Manual Review Required)", distilled_skill)
+        self.assertIn("2-space", distilled_skill)
+        self.assertIn("4-space", distilled_skill)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,21 @@ python skill_pipeline.py sync --source distilled/SKILL.md --root .
 - `--dry-run`: Preview actions without modifying files
 - `--json`: Emit structured JSON output
 
+## Try the Demo Fixtures
+
+Run the pipeline against the bundled `examples/messy-skills` directory to see `guard`, `lint`, and `distill` catch a hidden zero-width character, a dead path reference, synonym-based duplicate rules (`API keys` vs `credentials`), and a `2-space` vs `4-space` indentation conflict:
+
+```bash
+# 1. Catch the hidden zero-width Unicode character
+python skill_pipeline.py guard --skills-dir examples/messy-skills
+
+# 2. Detect dead paths, synonym overlaps, and the 2-space vs 4-space conflict
+python skill_pipeline.py lint --skills-dir examples/messy-skills --root .
+
+# 3. Preview full pipeline (--force overrides the guard halt for demo purposes)
+python skill_pipeline.py run --skills-dir examples/messy-skills --root . --force --dry-run
+```
+
 ## Running Tests
 
 ```bash
@@ -65,3 +80,5 @@ python -m unittest discover -v
 ## License
 
 Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**. See [LICENSE](LICENSE) for the full license text.
+
+> **Note:** Running `skill-pipeline` on your own `.md` skill or rule files does **not** place your markdown files or generated outputs under GNU AGPL-3.0.

@@ -21,6 +21,40 @@ import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 EXCLUDED_FILENAMES = frozenset({"README.md", "CHANGELOG.md", "DISTILL_REPORT.md"})
+EXCLUDED_DIRS = frozenset({"examples", "node_modules", "__pycache__"})
+
+DOMAIN_SYNONYMS: Dict[str, str] = {
+    "credential": "secret",
+    "credentials": "secret",
+    "apikey": "secret",
+    "apikeys": "secret",
+    "api_key": "secret",
+    "api_keys": "secret",
+    "token": "secret",
+    "tokens": "secret",
+    "secret": "secret",
+    "secrets": "secret",
+    "repo": "repository",
+    "repos": "repository",
+    "repository": "repository",
+    "folder": "directory",
+    "folders": "directory",
+    "dir": "directory",
+    "dirs": "directory",
+    "directory": "directory",
+    "js": "javascript",
+    "javascript": "javascript",
+    "ts": "typescript",
+    "typescript": "typescript",
+    "env": "environment",
+    "environment": "environment",
+}
+
+_NUMERIC_UNIT_RE = re.compile(r"\b\d+(?:\.\d+)?(?:-[a-zA-Z]+|[a-zA-Z%]+)?\b")
+_EXCLUSIVE_CHOICE_RE = re.compile(
+    r"\b(?:only\s+use|strictly\s+use|always\s+use|prefer)\b",
+    re.IGNORECASE,
+)
 
 MANAGED_BEGIN = "<!-- BEGIN skill-pipeline:managed -->"
 MANAGED_END = "<!-- END skill-pipeline:managed -->"
@@ -183,7 +217,7 @@ def discover_skill_files(
             continue
 
         rel = candidate.relative_to(resolved_base)
-        if any(part.startswith(".") for part in rel.parts[:-1]):
+        if any(part.startswith(".") or part in EXCLUDED_DIRS for part in rel.parts[:-1]):
             continue
         if candidate.name.startswith("."):
             continue
@@ -235,16 +269,21 @@ def _stem_word(word: str) -> str:
 
 
 def extract_keywords(text: str) -> Set[str]:
-    """Extract normalized, stemmed keywords from a rule string."""
+    """Extract normalized, stemmed keywords with domain synonym mapping."""
     cleaned = re.sub(r"`([^`]*)`", r" \1 ", text)
+    cleaned = re.sub(r"\bapi[\s_-]?keys?\b", "secret", cleaned, flags=re.IGNORECASE)
     tokens = re.findall(r"[a-zA-Z0-9_]+", cleaned.lower())
     keywords: Set[str] = set()
     for tok in tokens:
         if len(tok) < 2 or tok in STOPWORDS:
             continue
+        canonical = DOMAIN_SYNONYMS.get(tok)
+        if canonical:
+            keywords.add(canonical)
+            continue
         stemmed = _stem_word(tok)
         if len(stemmed) >= 2 and stemmed not in STOPWORDS:
-            keywords.add(stemmed)
+            keywords.add(DOMAIN_SYNONYMS.get(stemmed, stemmed))
     return keywords
 
 
@@ -496,23 +535,55 @@ def parse_rules_and_blocks(
     return rules, code_blocks, path_candidates
 
 
+def _extract_numeric_values(text: str) -> Set[str]:
+    """Extract numeric values and numeric+unit tokens (e.g. 2-space, 4px)."""
+    return {m.lower() for m in _NUMERIC_UNIT_RE.findall(text)}
+
+
+def _has_value_conflict(ra: RuleItem, rb: RuleItem) -> bool:
+    """Return True if two similar rules specify conflicting values or exclusive tools."""
+    nums_a = _extract_numeric_values(ra.text)
+    nums_b = _extract_numeric_values(rb.text)
+    if nums_a and nums_b and nums_a != nums_b:
+        return True
+
+    # Flag differing single backticked library/framework choices when both state an exclusive preference
+    if (
+        len(ra.identifiers) == 1
+        and len(rb.identifiers) == 1
+        and ra.identifiers[0].lower() != rb.identifiers[0].lower()
+        and _EXCLUSIVE_CHOICE_RE.search(ra.text)
+        and _EXCLUSIVE_CHOICE_RE.search(rb.text)
+    ):
+        id_a, id_b = ra.identifiers[0], rb.identifiers[0]
+        if "/" not in id_a and "/" not in id_b and "\\" not in id_a and "\\" not in id_b:
+            return True
+
+    return False
+
+
 def detect_rule_conflicts(rules: Sequence[RuleItem]) -> List[RuleConflict]:
-    """Detect pairs of rules with opposing polarity and high keyword overlap."""
+    """Detect opposing polarity conflicts and same-polarity value conflicts."""
     conflicts: List[RuleConflict] = []
     n = len(rules)
     for i in range(n):
         ra = rules[i]
-        if ra.polarity not in ("POS", "NEG"):
-            continue
         for j in range(i + 1, n):
             rb = rules[j]
-            if rb.polarity not in ("POS", "NEG") or ra.polarity == rb.polarity:
-                continue
             shared = sorted(ra.keywords & rb.keywords)
             if len(shared) < 2:
                 continue
             jaccard = jaccard_similarity(ra.keywords, rb.keywords)
-            if jaccard >= 0.35:
+
+            opposing = (
+                ra.polarity in ("POS", "NEG")
+                and rb.polarity in ("POS", "NEG")
+                and ra.polarity != rb.polarity
+                and jaccard >= 0.35
+            )
+            value_conflict = jaccard >= 0.50 and _has_value_conflict(ra, rb)
+
+            if opposing or value_conflict:
                 conflicts.append(RuleConflict(
                     rule_a=ra,
                     rule_b=rb,
