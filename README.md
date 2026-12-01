@@ -1,0 +1,68 @@
+# skill-pipeline
+
+A single-file, zero-dependency Python 3.9+ CLI & AI Skill tool (`skill_pipeline.py`) paired with a native `SKILL.md` trigger that runs a deterministic 4-stage pipeline (**Guard → Lint → Distill → Sync**) on AI agent markdown skills and rule files (`SKILL.md`, `CLAUDE.md`, `.cursorrules`, `.roo/rules/`, `GEMINI.md`).
+
+## Why `skill-pipeline`?
+
+As AI coding agent setups grow across teams and repositories, markdown rule files accumulate five common failure modes:
+
+1. **Prompt-Injection & Hidden Unicode Risks** — Invisible zero-width characters, BiDi Trojan Source overrides, ASCII tag smuggling, or dangerous `curl | bash` / credential-reading instructions hidden in third-party skills.
+2. **Context Bloat** — Redundant rules and duplicated code snippets silently consuming thousands of tokens in every prompt.
+3. **Contradictory Rules** — One file says *"Always use X"* while another says *"Never use X"*, causing erratic agent behavior.
+4. **Dead Path References** — Backticked file paths pointing to moved or deleted files.
+5. **Multi-Agent Config Drift** — `CLAUDE.md`, `.cursorrules`, `.roo/rules/skill-pipeline.md`, and `GEMINI.md` falling out of sync.
+
+## The 4-Stage Pipeline
+
+| Stage | Subcommand | Purpose |
+| :--- | :--- | :--- |
+| **1. Guard** | `guard` | Scans `.md` skill files for hidden Unicode (`U+200B`–`U+200F`, `U+202A`–`U+202E`, `U+2060`–`U+2069`, `U+E0000`–`U+E007F`), dangerous shell commands, credential reads, and exfiltration URLs. Exits `1` on `HIGH` findings. |
+| **2. Lint** | `lint` | Estimates total tokens against `--budget` (default `4000`), checks backticked local paths against `--root`, and detects opposing `POS` vs `NEG` rule conflicts. |
+| **3. Distill** | `distill` | Clusters overlapping rules via stemmed keyword Jaccard similarity (`>= --threshold`, default `0.55`), preserves all unique backticked identifiers and SHA-256 deduplicated fenced code blocks, isolates unresolved conflicts, and writes `<out-dir>/SKILL.md` + `<out-dir>/DISTILL_REPORT.md`. |
+| **4. Sync** | `sync` | Strips YAML frontmatter and idempotently updates `<!-- BEGIN skill-pipeline:managed -->` ... `<!-- END skill-pipeline:managed -->` blocks across target agent config files without touching user-written content. |
+
+## Quickstart
+
+Requires **Python 3.9+** (standard library only — zero `pip install` needed).
+
+```bash
+# Run the full 4-stage pipeline
+python skill_pipeline.py run --skills-dir . --root .
+
+# Preview changes without writing any files
+python skill_pipeline.py run --skills-dir . --root . --dry-run
+
+# Machine-readable JSON output for CI or AI agents
+python skill_pipeline.py run --skills-dir . --root . --json
+
+# Run individual stages
+python skill_pipeline.py guard --skills-dir .
+python skill_pipeline.py lint --skills-dir . --root . --budget 4000
+python skill_pipeline.py distill --skills-dir . --out-dir distilled --threshold 0.55
+python skill_pipeline.py sync --source distilled/SKILL.md --root .
+```
+
+### Common Flags
+
+- `--skills-dir`: Directory containing markdown skill files (default: `.`)
+- `--root`: Project root for path validation and sync targets (default: `.`)
+- `--out-dir`: Output directory for `distill` (default: `distilled`)
+- `--name`: Skill name in distilled YAML frontmatter (default: `distilled-skill`)
+- `--budget`: Token budget warning threshold for `lint` (default: `4000`)
+- `--threshold`: Jaccard similarity threshold for `distill` clustering (default: `0.55`)
+- `--source`: Source markdown file for `sync` (default: `<out-dir>/SKILL.md`)
+- `--targets`: Space-separated list of target files for `sync`
+- `--force`: Continue `run` even if `guard` reports `HIGH` findings
+- `--dry-run`: Preview actions without modifying files
+- `--json`: Emit structured JSON output
+
+## Running Tests
+
+```bash
+python -m unittest discover -v
+```
+
+## License
+
+Licensed under the **PolyForm Noncommercial License 1.0.0** (Copyright (c) 2026 Abubakar Jutt).  
+You may freely use, modify, and share this software for any **noncommercial** purpose. Commercial sale, paid redistribution, or use in connection with any commercial product or service is strictly prohibited. See [LICENSE](LICENSE) for the full license text.
