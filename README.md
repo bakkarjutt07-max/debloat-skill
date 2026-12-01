@@ -1,6 +1,6 @@
 # skill-pipeline
 
-A single-file, zero-dependency Python 3.9+ CLI & AI Skill tool (`skill_pipeline.py`) paired with a native `SKILL.md` trigger that runs a deterministic 4-stage pipeline (**Guard → Lint → Distill → Sync**) on AI agent markdown skills and rule files (`SKILL.md`, `CLAUDE.md`, `.cursorrules`, `.roo/rules/`, `GEMINI.md`).
+A single-file, zero-dependency Python 3.10+ CLI & AI Skill tool (`skill_pipeline.py`) paired with a native `SKILL.md` trigger that runs a deterministic 4-stage pipeline (**Guard → Lint → Distill → Sync**) on AI agent markdown skills and rule files (`SKILL.md`, `CLAUDE.md`, `.cursorrules`, `.roo/rules/`, `GEMINI.md`).
 
 ## Why `skill-pipeline`?
 
@@ -23,7 +23,7 @@ As AI coding agent setups grow across teams and repositories, markdown rule file
 
 ## Quickstart
 
-Requires **Python 3.9+** (standard library only — zero `pip install` needed).
+Requires **Python 3.10+** (tested on 3.11–3.13 in CI; standard library only — zero `pip install` needed).
 
 ```bash
 # Run the full 4-stage pipeline
