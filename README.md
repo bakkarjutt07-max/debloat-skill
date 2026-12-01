@@ -1,4 +1,4 @@
-<h1 align="center">skill-pipeline</h1>
+<h1 align="center">debloat-skill</h1>
 
 <p align="center">
   <b>Guard, lint, deduplicate, and sync AI agent skills &amp; rule files in one deterministic pipeline.</b><br>
@@ -24,17 +24,17 @@
 
 ---
 
-## Why `skill-pipeline`?
+## Why `debloat-skill`?
 
 As AI coding agent setups grow across repositories, markdown rule files (`SKILL.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `.roo/rules/`, `GEMINI.md`) accumulate five silent failure modes:
 
-| Problem | What goes wrong | How `skill-pipeline` fixes it |
+| Problem | What goes wrong | How `debloat-skill` fixes it |
 | :--- | :--- | :--- |
 | **Prompt-injection &amp; hidden Unicode** | Invisible zero-width/BiDi characters, malicious `<!-- ... -->` comments, `Bash(*)` frontmatter escalation, or `curl \| bash` hidden in third-party skills | **Stage 1 (`guard`)** scans every line, scores risk `0–100` (`SAFE` / `REVIEW` / `BLOCK`), strips invisible Unicode with `--fix`, and exports GitHub **SARIF v2.1.0** |
 | **Context bloat** | Duplicate rules and repeated code snippets burn thousands of tokens on every agent turn | **Stage 3 (`distill`)** merges semantic duplicates (with domain synonym normalization), deduplicates code blocks via SHA-256, and splits overflow with `--split-budget` |
 | **Contradictory rules** | One file says *"Always use 2-space"* while another says *"4-space"*, or *"Always use X"* vs *"Never use X"* | **Stage 2 (`lint`)** &amp; **Stage 3 (`distill`)** detect polarity + numeric/value conflicts and isolate them under `## Unresolved Rule Conflicts` |
 | **Dead path references** | Backticked paths point to deleted or renamed files (while slash commands like `/plugin` cause false alarms) | **Stage 2 (`lint`)** validates local paths against `--root`, strips `:L40-52` anchors, and ignores `/commands` and `~/...` |
-| **Multi-agent config drift** | `CLAUDE.md`, `.cursor/rules/skill-pipeline.mdc`, `.roo/rules/`, and `GEMINI.md` fall out of sync | **Stage 4 (`sync`)** idempotently updates `<!-- BEGIN/END skill-pipeline:managed -->` blocks while preserving user edits |
+| **Multi-agent config drift** | `CLAUDE.md`, `.cursor/rules/debloat-skill.mdc`, `.roo/rules/`, and `GEMINI.md` fall out of sync | **Stage 4 (`sync`)** idempotently updates `<!-- BEGIN/END debloat-skill:managed -->` blocks while preserving user edits |
 
 ---
 
@@ -61,24 +61,24 @@ Requires **Python 3.10+** (tested on `3.11`, `3.12`, and `3.13` in CI). Zero thi
 
 ```bash
 # Option A: Run directly from a cloned repo (no install needed)
-python skill_pipeline.py --help
+python debloat_skill.py --help
 
 # Option B: Install globally as a CLI command via pipx
 pipx install git+https://github.com/bakkarjutt07-max/skill-pipeline.git
-skill-pipeline --help
+debloat-skill --help
 ```
 
 ### 2. Run the 4-stage pipeline
 
 ```bash
 # Full pipeline (Guard -> Lint -> Distill -> Sync)
-python skill_pipeline.py run --skills-dir . --root .
+python debloat_skill.py run --skills-dir . --root .
 
 # Preview all changes without writing any files
-python skill_pipeline.py run --skills-dir . --root . --dry-run
+python debloat_skill.py run --skills-dir . --root . --dry-run
 
 # Machine-readable JSON output for CI or AI agents
-python skill_pipeline.py run --skills-dir . --root . --format json
+python debloat_skill.py run --skills-dir . --root . --format json
 ```
 
 ### 3. Try the bundled demo (`examples/messy-skills`)
@@ -87,13 +87,13 @@ The repository includes 3 realistic messy skill files in [examples/messy-skills]
 
 ```bash
 # 1. Catch the hidden zero-width Unicode character (exits 1 with BLOCK verdict)
-python skill_pipeline.py guard --skills-dir examples/messy-skills
+python debloat_skill.py guard --skills-dir examples/messy-skills
 
 # 2. Detect the dead path, synonym overlap, and 2-space vs 4-space conflict
-python skill_pipeline.py lint --skills-dir examples/messy-skills --root .
+python debloat_skill.py lint --skills-dir examples/messy-skills --root .
 
 # 3. Preview full distillation & sync (--force overrides guard halt for demo)
-python skill_pipeline.py run --skills-dir examples/messy-skills --root . --force --dry-run
+python debloat_skill.py run --skills-dir examples/messy-skills --root . --force --dry-run
 ```
 
 ---
@@ -118,7 +118,7 @@ $$\text{Risk Score} = \min(100,\; \text{HIGH} \times 35 + \text{WARN} \times 12)
 | Category | Severity | What is detected |
 | :--- | :---: | :--- |
 | **Hidden Unicode** | `HIGH` | Zero-width (`U+200B`–`U+200F`), BiDi overrides (`U+202A`–`U+202E`, Trojan Source), invisible joiners (`U+2060`–`U+2069`), Unicode tag smuggling (`U+E0000`–`U+E007F`). Leading UTF-8 BOM at line 1 col 1 is allowed. |
-| **HTML Comment Injection** | `HIGH` / `WARN` | `<!-- ... -->` comments with `ignore previous`, `override`, `system prompt`, `curl`, `bash`, `base64`, etc. (`HIGH`), or imperative/URL directives (`WARN`). Ignores `skill-pipeline:managed` markers. |
+| **HTML Comment Injection** | `HIGH` / `WARN` | `<!-- ... -->` comments with `ignore previous`, `override`, `system prompt`, `curl`, `bash`, `base64`, etc. (`HIGH`), or imperative/URL directives (`WARN`). Ignores `debloat-skill:managed` markers. |
 | **Frontmatter Capabilities** | `HIGH` / `WARN` | `allowed-tools` / `permissions` granting `Bash(*)`, bare `Bash`, `shell: true`, `exec`, `permissions: all`, `Write(/*)` (`HIGH`), or `Write(*)`, `Edit(*)`, `WebFetch(*)` (`WARN`). |
 | **Shell &amp; Credential Access** | `HIGH` | `curl\|wget ... \| sh/bash`, destructive `rm -rf` on `/`, `~`, `$HOME`, `*`, `base64 -d \| sh/python/node`, and reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.npmrc`, `cat .env`. |
 | **Supply-Chain Risks** | `HIGH` / `WARN` | `pip install git+http://` (`HIGH`), unpinned `npx <pkg>` (`WARN`), remote `.sh`/`.ps1`/`.exe`/`.bin` downloads (`WARN`), and `webhook.site`/`requestbin`/`pipedream`/`ngrok`/raw IPv4 URLs (`WARN`). |
@@ -157,10 +157,10 @@ Strips YAML frontmatter from `<out-dir>/SKILL.md` and updates managed blocks in-
 
 | Agent Tool | Default Target Path | Special Behavior |
 | :--- | :--- | :--- |
-| **Claude Code** | `CLAUDE.md` | Updates `<!-- BEGIN/END skill-pipeline:managed -->` block |
-| **Cursor** | `.cursor/rules/skill-pipeline.mdc` | Auto-initializes new `.mdc` files with `alwaysApply: true` YAML frontmatter |
-| **Roo Code** | `.roo/rules/skill-pipeline.md` | Creates `.roo/rules/` directory if missing |
-| **Gemini CLI** | `GEMINI.md` | Updates `<!-- BEGIN/END skill-pipeline:managed -->` block |
+| **Claude Code** | `CLAUDE.md` | Updates `<!-- BEGIN/END debloat-skill:managed -->` block |
+| **Cursor** | `.cursor/rules/debloat-skill.mdc` | Auto-initializes new `.mdc` files with `alwaysApply: true` YAML frontmatter |
+| **Roo Code** | `.roo/rules/debloat-skill.md` | Creates `.roo/rules/` directory if missing |
+| **Gemini CLI** | `GEMINI.md` | Updates `<!-- BEGIN/END debloat-skill:managed -->` block |
 
 ---
 
@@ -168,7 +168,7 @@ Strips YAML frontmatter from `<out-dir>/SKILL.md` and updates managed blocks in-
 
 Evaluated on a production 7-skill suite (`Ponytail`, 7 `SKILL.md` files):
 
-| Metric | Before (Raw Suite) | After (`skill-pipeline v0.3.0`) | Improvement |
+| Metric | Before (Raw Suite) | After (`debloat-skill v0.3.0`) | Improvement |
 | :--- | :---: | :---: | :--- |
 | **Rules** | 103 raw rules | 77 distilled rules | **26 duplicate clusters merged** |
 | **Estimated Tokens** | 7,050 tokens | 1,999 tokens | **71.6% token reduction** |
@@ -187,7 +187,7 @@ Evaluated on a production 7-skill suite (`Ponytail`, 7 `SKILL.md` files):
     root: "."
     budget: "4000"
     format: "sarif"
-    sarif-file: "skill-pipeline.sarif"
+    sarif-file: "debloat-skill.sarif"
 ```
 
 ### Pre-Commit Hook (`.pre-commit-config.yaml`)
@@ -197,8 +197,8 @@ repos:
   - repo: https://github.com/bakkarjutt07-max/skill-pipeline
     rev: v0.3.0
     hooks:
-      - id: skill-pipeline-guard
-      - id: skill-pipeline-lint
+      - id: debloat-skill-guard
+      - id: debloat-skill-lint
 ```
 
 <details>
@@ -231,8 +231,8 @@ repos:
 
 ```bash
 python -m unittest discover -v
-python skill_pipeline.py guard --skills-dir .
-python skill_pipeline.py lint --skills-dir . --root .
+python debloat_skill.py guard --skills-dir .
+python debloat_skill.py lint --skills-dir . --root .
 ```
 
 All **23 unit tests** run with zero external dependencies.
@@ -243,4 +243,4 @@ All **23 unit tests** run with zero external dependencies.
 
 Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**. See [LICENSE](LICENSE) for the full license text.
 
-> **Note:** Running `skill-pipeline` on your own `.md` skill or rule files does **not** place your markdown files or generated outputs under GNU AGPL-3.0.
+> **Note:** Running `debloat-skill` on your own `.md` skill or rule files does **not** place your markdown files or generated outputs under GNU AGPL-3.0.

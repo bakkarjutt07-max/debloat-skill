@@ -1,4 +1,4 @@
-name: "skill-pipeline"
+name: "debloat-skill"
 description: "Zero-dependency 4-stage deterministic pipeline for AI agent skills & rules (Guard -> Lint -> Distill -> Sync)"
 
 inputs:
@@ -35,15 +35,15 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
 
-    - name: Run skill-pipeline guard
+    - name: Run debloat-skill guard
       shell: bash
       run: |
         if [ "${{ inputs.format }}" = "sarif" ] && [ -n "${{ inputs.sarif-file }}" ]; then
-          python "${{ github.action_path }}/skill_pipeline.py" guard --skills-dir "${{ inputs.skills-dir }}" --format sarif > "${{ inputs.sarif-file }}"
+          python "${{ github.action_path }}/debloat_skill.py" guard --skills-dir "${{ inputs.skills-dir }}" --format sarif > "${{ inputs.sarif-file }}"
         else
-          python "${{ github.action_path }}/skill_pipeline.py" guard --skills-dir "${{ inputs.skills-dir }}" --format "${{ inputs.format }}"
+          python "${{ github.action_path }}/debloat_skill.py" guard --skills-dir "${{ inputs.skills-dir }}" --format "${{ inputs.format }}"
         fi
 
-    - name: Run skill-pipeline lint
+    - name: Run debloat-skill lint
       shell: bash
-      run: python "${{ github.action_path }}/skill_pipeline.py" lint --skills-dir "${{ inputs.skills-dir }}" --root "${{ inputs.root }}" --budget "${{ inputs.budget }}"
+      run: python "${{ github.action_path }}/debloat_skill.py" lint --skills-dir "${{ inputs.skills-dir }}" --root "${{ inputs.root }}" --budget "${{ inputs.budget }}"

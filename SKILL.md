@@ -1,11 +1,11 @@
 ---
-name: skill-pipeline
+name: debloat-skill
 description: Run the zero-dependency 4-stage AI skill & rule pipeline (Guard -> Lint -> Distill -> Sync) on markdown skills and agent rule files.
 ---
 
-# skill-pipeline
+# debloat-skill
 
-Use `skill_pipeline.py` to audit, lint, deduplicate, and synchronize AI agent markdown skills and rule files across tools (Claude Code, Cursor, Roo Code, and Gemini CLI).
+Use `debloat_skill.py` to audit, lint, deduplicate, and synchronize AI agent markdown skills and rule files across tools (Claude Code, Cursor, Roo Code, and Gemini CLI).
 
 ## Pipeline Stages
 
@@ -19,11 +19,11 @@ Use `skill_pipeline.py` to audit, lint, deduplicate, and synchronize AI agent ma
 Run the full pipeline or individual stages from the repository root:
 
 ```bash
-python skill_pipeline.py guard --skills-dir .
-python skill_pipeline.py lint --skills-dir . --root .
-python skill_pipeline.py distill --skills-dir . --out-dir distilled
-python skill_pipeline.py sync --source <out-dir>/SKILL.md --root .
-python skill_pipeline.py run --skills-dir . --root . --dry-run --json
+python debloat_skill.py guard --skills-dir .
+python debloat_skill.py lint --skills-dir . --root .
+python debloat_skill.py distill --skills-dir . --out-dir distilled
+python debloat_skill.py sync --source <out-dir>/SKILL.md --root .
+python debloat_skill.py run --skills-dir . --root . --dry-run --json
 ```
 
 ## Operational Rules
@@ -31,4 +31,4 @@ python skill_pipeline.py run --skills-dir . --root . --dry-run --json
 - Always run `guard` before `distill` or `sync` when ingesting third-party skill files.
 - Never use `--force` on `run` unless you have manually inspected and cleared every `HIGH` finding.
 - Always preview destructive or multi-file writes with `--dry-run` first when testing new `--skills-dir` or `--targets` configurations.
-- Run `python -m unittest discover -v` after modifying `skill_pipeline.py` to verify all tests pass.
+- Run `python -m unittest discover -v` after modifying `debloat_skill.py` to verify all tests pass.

@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "skill-pipeline"
+name = "debloat-skill"
 version = "0.3.0"
 description = "Zero-dependency 4-stage deterministic pipeline for AI agent skills & rules (Guard -> Lint -> Distill -> Sync)"
 readme = "README.md"
@@ -12,7 +12,7 @@ license = {text = "GNU AGPL-3.0"}
 dependencies = []
 
 [project.scripts]
-skill-pipeline = "skill_pipeline:main"
+debloat-skill = "debloat_skill:main"
 
 [tool.setuptools]
-py-modules = ["skill_pipeline"]
+py-modules = ["debloat_skill"]

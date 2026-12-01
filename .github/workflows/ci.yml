@@ -28,9 +28,9 @@ jobs:
       - name: Verify zero-dependency package install & CLI
         run: |
           pip install --no-build-isolation --no-deps .
-          skill-pipeline --help
+          debloat-skill --help
 
-      - name: Run skill-pipeline dogfooding checks
+      - name: Run debloat-skill dogfooding checks
         run: |
-          skill-pipeline guard --skills-dir .
-          skill-pipeline lint --skills-dir . --root .
+          debloat-skill guard --skills-dir .
+          debloat-skill lint --skills-dir . --root .
