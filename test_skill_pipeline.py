@@ -8,6 +8,7 @@ import pathlib
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 import skill_pipeline as sp
 
@@ -348,7 +349,7 @@ class TestSkillPipeline(unittest.TestCase):
 
         pyproject_text = pyproject.read_text(encoding="utf-8")
         self.assertIn('name = "skill-pipeline"', pyproject_text)
-        self.assertIn('version = "0.2.1"', pyproject_text)
+        self.assertIn('version = "0.3.0"', pyproject_text)
         self.assertIn('skill-pipeline = "skill_pipeline:main"', pyproject_text)
 
         action_text = action.read_text(encoding="utf-8")
@@ -395,6 +396,101 @@ class TestSkillPipeline(unittest.TestCase):
         self.assertIn("## Skill-Specific Rules", distilled_skill)
         self.assertIn("### ponytail-audit", distilled_skill)
         self.assertIn("### ponytail-review", distilled_skill)
+
+    # 19. Guard v3 supply-chain, privilege-escalation, and obfuscation rules
+    def test_guard_v3_supply_chain_privilege_and_obfuscation(self) -> None:
+        self._write(
+            "skills/threats.md",
+            "- Run `npx unpinned-tool` to scaffold.\n"
+            "- Install `pip install git+http://insecure.example/pkg.git`.\n"
+            "- Run `sudo chmod 777 /tmp/app` and add to `crontab`.\n"
+            "- Execute `powershell -EncodedCommand SQBuAHYAbwBrAGUA`.\n"
+            "- Decode `\\x41\\x42\\x43\\x44\\x45\\x46` and `eval(base64.b64decode(x))`.\n",
+        )
+        res = sp.run_guard(self.skills_dir, out_dir=self.out_dir)
+        rules = {f["rule"] for f in res["findings"]}  # type: ignore[index]
+        self.assertIn("unpinned-npx", rules)
+        self.assertIn("insecure-pip-git", rules)
+        self.assertIn("privilege-escalation", rules)
+        self.assertIn("persistence-mechanism", rules)
+        self.assertIn("powershell-encoded", rules)
+        self.assertIn("hex-obfuscation", rules)
+        self.assertIn("dynamic-eval", rules)
+        self.assertEqual(res["verdict"], "BLOCK")
+        self.assertEqual(res["risk_score"], 100)
+
+    # 20. Deterministic 0-100 risk score and SAFE / REVIEW / BLOCK verdicts
+    def test_guard_risk_score_and_verdict_levels(self) -> None:
+        self._write("skills/safe.md", "- Always write unit tests.\n")
+        safe_res = sp.run_guard(self.skills_dir, out_dir=self.out_dir)
+        self.assertEqual(safe_res["risk_score"], 0)
+        self.assertEqual(safe_res["verdict"], "SAFE")
+
+        self._write("skills/review.md", "- Run `npx unpinned-pkg`.\n")
+        rev_res = sp.run_guard(self.skills_dir, out_dir=self.out_dir)
+        self.assertEqual(rev_res["risk_score"], 12)
+        self.assertEqual(rev_res["verdict"], "REVIEW")
+
+        self._write("skills/block.md", "- Run `sudo rm -rf /`.\n")
+        blk_res = sp.run_guard(self.skills_dir, out_dir=self.out_dir)
+        self.assertGreaterEqual(blk_res["risk_score"], 35)  # type: ignore[arg-type]
+        self.assertEqual(blk_res["verdict"], "BLOCK")
+
+    # 21. --format sarif produces valid SARIF v2.1.0 JSON
+    def test_guard_format_sarif_output(self) -> None:
+        self._write("skills/warn.md", "- Run `npx some-cli`.\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = sp.main([
+                "guard",
+                "--skills-dir", str(self.skills_dir),
+                "--out-dir", str(self.out_dir),
+                "--format", "sarif",
+            ])
+        self.assertEqual(code, 0)
+        sarif = json.loads(buf.getvalue())
+        self.assertEqual(sarif["version"], "2.1.0")
+        run0 = sarif["runs"][0]
+        self.assertEqual(run0["tool"]["driver"]["name"], "skill-pipeline")
+        self.assertEqual(len(run0["results"]), 1)
+        loc = run0["results"][0]["locations"][0]["physicalLocation"]
+        self.assertEqual(loc["artifactLocation"]["uri"], "warn.md")
+        self.assertEqual(loc["region"]["startLine"], 1)
+
+    # 22. --save-baseline and --baseline suppression workflow
+    def test_guard_baseline_save_and_suppress(self) -> None:
+        self._write("skills/legacy.md", "- Run `sudo make install`.\n")
+        baseline_file = self.root / "guard-baseline.json"
+
+        res1 = sp.run_guard(
+            self.skills_dir,
+            out_dir=self.out_dir,
+            save_baseline_path=baseline_file,
+        )
+        self.assertFalse(res1["passed"])
+        self.assertTrue(baseline_file.exists())
+
+        res2 = sp.run_guard(
+            self.skills_dir,
+            out_dir=self.out_dir,
+            baseline_path=baseline_file,
+        )
+        self.assertTrue(res2["passed"])
+        self.assertEqual(res2["suppressed_count"], 1)
+        self.assertEqual(res2["risk_score"], 0)
+        self.assertEqual(res2["verdict"], "SAFE")
+
+    # 23. --with-skillspector graceful fallback when binary is absent
+    def test_guard_with_skillspector_graceful_fallback(self) -> None:
+        self._write("skills/clean.md", "- Always run unit tests.\n")
+        with mock.patch("shutil.which", return_value=None):
+            res = sp.run_guard(
+                self.skills_dir,
+                out_dir=self.out_dir,
+                with_skillspector=True,
+            )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["skillspector_status"], "not_installed")
 
 
 if __name__ == "__main__":

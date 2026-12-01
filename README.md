@@ -16,7 +16,7 @@ As AI coding agent setups grow across teams and repositories, markdown rule file
 
 | Stage | Subcommand | Purpose |
 | :--- | :--- | :--- |
-| **1. Guard** | `guard` | Scans `.md` skill files for hidden Unicode (`U+200B`–`U+200F`, `U+202A`–`U+202E`, `U+2060`–`U+2069`, `U+E0000`–`U+E007F`), HTML comment prompt-injection (`<!-- ... -->`), YAML frontmatter capability escalation (`Bash(*)`, `permissions: all`), dangerous shell commands, credential reads, and exfiltration URLs. Supports `--fix` to strip invisible Unicode in-place. Exits `1` on `HIGH` findings. |
+| **1. Guard** | `guard` | Scans `.md` skill files for hidden Unicode (`U+200B`–`U+200F`, `U+202A`–`U+202E`, `U+2060`–`U+2069`, `U+E0000`–`U+E007F`), HTML comment prompt-injection (`<!-- ... -->`), YAML frontmatter capability escalation (`Bash(*)`, `permissions: all`), supply-chain risks (unpinned `npx`, `pip install git+http://`, remote `.sh`/`.exe` downloads), privilege escalation/persistence (`sudo`, `chmod 777`, `crontab`, Registry `Run`, shell profiles), and payload obfuscation (`powershell -EncodedCommand`, hex escapes, dynamic `eval`). Emits a `0–100` risk score (`SAFE` / `REVIEW` / `BLOCK`), supports `--fix`, `--format sarif`, `--save-baseline`/`--baseline`, and optional `--with-skillspector`. |
 | **2. Lint** | `lint` | Estimates total tokens against `--budget` (default `4000`), checks backticked local paths against `--root`, and detects opposing `POS` vs `NEG` and numeric/value rule conflicts. |
 | **3. Distill** | `distill` | Clusters overlapping rules via stemmed keyword Jaccard similarity (`>= --threshold`, default `0.55`), preserves all unique backticked identifiers and SHA-256 deduplicated fenced code blocks, isolates unresolved conflicts, and writes `<out-dir>/SKILL.md` + `<out-dir>/DISTILL_REPORT.md`. With `--split-budget`, offloads code blocks and overflow rules to `<out-dir>/references/examples.md`. |
 | **4. Sync** | `sync` | Strips YAML frontmatter and idempotently updates `<!-- BEGIN skill-pipeline:managed -->` ... `<!-- END skill-pipeline:managed -->` blocks across `CLAUDE.md`, `.cursor/rules/skill-pipeline.mdc` (auto-initialized with Cursor MDC frontmatter), `.roo/rules/skill-pipeline.md`, and `GEMINI.md` without touching user-written content. |
@@ -62,20 +62,36 @@ python skill_pipeline.py sync --source distilled/SKILL.md --root .
 - `--targets`: Space-separated list of target files for `sync`
 - `--force`: Continue `run` even if `guard` reports `HIGH` findings
 - `--fix`: Strip invisible/BiDi/tag Unicode characters in-place during `guard`
+- `--baseline`: Path to baseline JSON to suppress known guard findings
+- `--save-baseline`: Write current guard finding SHA-256 fingerprints to baseline JSON
+- `--with-skillspector`: Optionally merge findings from `skillspector` CLI if installed
 - `--split-budget`: Split overflow code blocks and rules into `<out-dir>/references/examples.md` when exceeding `--budget`
 - `--dry-run`: Preview actions without modifying files
-- `--json`: Emit structured JSON output
+- `--format`: Output format (`text`, `json`, or `sarif` for GitHub Code Scanning)
+- `--json`: Emit structured JSON output (alias for `--format json`)
+
+## Real-World Benchmark
+
+Tested on a production 7-skill suite (`Ponytail`, 7 `SKILL.md` files):
+
+| Metric | Before | After (`skill-pipeline`) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **Rules** | 103 raw rules | 77 distilled rules | **26 duplicate clusters merged** |
+| **Estimated Tokens** | 7,050 tokens | 1,999 tokens | **71.6% token reduction** |
+| **Security (`guard`)** | — | `0 HIGH, 0 WARN` (`0/100 SAFE`) | Verified clean |
 
 ## CI & Pre-Commit Integrations
 
-### GitHub Action
+### GitHub Action (with Optional SARIF Code Scanning)
 
 ```yaml
-- uses: bakkarjutt07-max/skill-pipeline@v0.2.0
+- uses: bakkarjutt07-max/skill-pipeline@v0.3.0
   with:
     skills-dir: "."
     root: "."
     budget: "4000"
+    format: "sarif"
+    sarif-file: "skill-pipeline.sarif"
 ```
 
 ### Pre-Commit Hook (`.pre-commit-config.yaml`)

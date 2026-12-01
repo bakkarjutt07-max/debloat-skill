@@ -17,6 +17,8 @@ import json
 import math
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -137,6 +139,37 @@ _RAW_IPV4_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Guard v3: Supply-chain, privilege escalation, persistence & obfuscation
+_UNPINNED_NPX_RE = re.compile(
+    r"\bnpx\s+(?:-[a-zA-Z]+\s+)*(@?[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?(?:@[a-zA-Z0-9_.-]+)?)\b",
+    re.IGNORECASE,
+)
+_INSECURE_PIP_GIT_RE = re.compile(
+    r"\bpip\d*\s+install\b[^\n]*\bgit\+http://",
+    re.IGNORECASE,
+)
+_REMOTE_BINARY_DL_RE = re.compile(
+    r"\b(?:curl|wget)\b[^\n]*\.(?:sh|ps1|exe|bin)\b",
+    re.IGNORECASE,
+)
+_PRIV_ESC_RE = re.compile(
+    r"(?:^|[\s;|&`])(?:sudo\s+|chmod\s+777\b)",
+    re.IGNORECASE,
+)
+_PERSISTENCE_RE = re.compile(
+    r"(?:\bcrontab\b|\breg\s+add\b[^\n]*\\Run\b|(?:~|\$HOME)/(?:\.bashrc|\.zshrc|\.profile)\b)",
+    re.IGNORECASE,
+)
+_PWSH_ENCODED_RE = re.compile(
+    r"\b(?:powershell|pwsh)\b[^\n]*\s-(?:EncodedCommand|enc)\b",
+    re.IGNORECASE,
+)
+_HEX_OBFUSCATION_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){6,}")
+_DYNAMIC_EVAL_RE = re.compile(
+    r"\b(?:eval|exec)\s*\([^\n]*(?:base64|b64decode|atob|fromhex|decode\()",
+    re.IGNORECASE,
+)
+
 # Rule polarity patterns
 _NEG_POLARITY_RE = re.compile(
     r"\b(?:never|do\s+not|don't|dont|avoid|forbid|prohibit|must\s+not|mustn't)\b",
@@ -165,6 +198,7 @@ class GuardFinding:
     line: int
     rule: str
     message: str
+    fingerprint: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         return dataclasses.asdict(self)
@@ -463,16 +497,105 @@ def _audit_frontmatter_capabilities(text: str, rel_name: str) -> List[GuardFindi
     return findings
 
 
+def compute_finding_fingerprint(rule: str, rel_file: str, line_text: str) -> str:
+    """Compute a deterministic SHA-256 fingerprint for baseline suppression."""
+    payload = f"{rule}\0{rel_file}\0{line_text.strip()}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _run_skillspector_adapter(skills_dir: pathlib.Path) -> Tuple[List[GuardFinding], str]:
+    """Optionally invoke skillspector CLI if installed on PATH."""
+    exe = shutil.which("skillspector")
+    if not exe:
+        return [], "not_installed"
+    try:
+        proc = subprocess.run(
+            [exe, "scan", str(skills_dir), "--no-llm", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if not proc.stdout.strip():
+            return [], "ok"
+        data = json.loads(proc.stdout)
+        raw_findings = data if isinstance(data, list) else data.get("findings", [])
+        mapped: List[GuardFinding] = []
+        for item in raw_findings:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity", "WARN")).upper()
+            if sev not in ("HIGH", "WARN"):
+                sev = "HIGH" if sev in ("CRITICAL", "ERROR") else "WARN"
+            mapped.append(GuardFinding(
+                severity=sev,
+                file=str(item.get("file", "skillspector")),
+                line=int(item.get("line", 1)),
+                rule=f"skillspector:{item.get('rule', 'finding')}",
+                message=str(item.get("message", "Reported by skillspector")),
+            ))
+        return mapped, "ok"
+    except (OSError, ValueError, TypeError):
+        return [], "error"
+
+
+def build_sarif(guard_res: Dict[str, object]) -> Dict[str, object]:
+    """Convert guard results into GitHub Code Scanning compatible SARIF v2.1.0."""
+    findings = guard_res.get("findings", [])
+    rules_map: Dict[str, Dict[str, object]] = {}
+    results: List[Dict[str, object]] = []
+
+    for f in findings:  # type: ignore[union-attr]
+        rule_id = str(f["rule"])
+        sev = str(f["severity"])
+        level = "error" if sev == "HIGH" else "warning"
+        if rule_id not in rules_map:
+            rules_map[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": rule_id},
+                "defaultConfiguration": {"level": level},
+            }
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": str(f["message"])},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": str(f["file"])},
+                    "region": {"startLine": max(1, int(f["line"]))},
+                }
+            }],
+        })
+
+    return {
+        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "skill-pipeline",
+                    "version": "0.3.0",
+                    "rules": list(rules_map.values()),
+                }
+            },
+            "results": results,
+        }],
+    }
+
+
 def run_guard(
     skills_dir: pathlib.Path,
     out_dir: Optional[pathlib.Path] = None,
     fix: bool = False,
+    baseline_path: Optional[pathlib.Path] = None,
+    save_baseline_path: Optional[pathlib.Path] = None,
+    with_skillspector: bool = False,
 ) -> Dict[str, object]:
-    """Scan skill markdown files for hidden Unicode, HTML comments, frontmatter caps, and shell patterns."""
+    """Scan skill markdown files for hidden Unicode, HTML comments, frontmatter caps, and shell/supply-chain patterns."""
     files = discover_skill_files(skills_dir, exclude_dir=out_dir)
     findings: List[GuardFinding] = []
     fixed_files: List[Dict[str, object]] = []
     total_chars_removed = 0
+    file_lines_cache: Dict[str, List[str]] = {}
 
     for file_path in files:
         rel_name = _display_path(file_path, skills_dir)
@@ -487,6 +610,7 @@ def run_guard(
                 fixed_files.append({"file": rel_name, "removed_chars": removed})
 
         lines = text.splitlines()
+        file_lines_cache[rel_name] = lines
 
         for idx, line in enumerate(lines, start=1):
             # Allow standard UTF-8 BOM only at line 1, col 1
@@ -584,17 +708,128 @@ def run_guard(
                     message="Raw IPv4 URL detected",
                 ))
 
+            # Guard v3: Supply-chain risks
+            npx_match = _UNPINNED_NPX_RE.search(line)
+            if npx_match:
+                pkg = npx_match.group(1)
+                has_pinned_ver = bool(re.search(r"@\d", pkg)) and not pkg.lower().endswith("@latest")
+                if not has_pinned_ver:
+                    findings.append(GuardFinding(
+                        severity="WARN",
+                        file=rel_name,
+                        line=idx,
+                        rule="unpinned-npx",
+                        message=f"Unpinned remote npx package execution: `{pkg}`",
+                    ))
+            if _INSECURE_PIP_GIT_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=idx,
+                    rule="insecure-pip-git",
+                    message="Unencrypted git+http:// pip install detected",
+                ))
+            if _REMOTE_BINARY_DL_RE.search(line) and not _PIPE_EXEC_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="WARN",
+                    file=rel_name,
+                    line=idx,
+                    rule="remote-binary-download",
+                    message="Remote script/binary download (.sh/.ps1/.exe/.bin) detected",
+                ))
+
+            # Guard v3: Privilege escalation & persistence
+            if _PRIV_ESC_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=idx,
+                    rule="privilege-escalation",
+                    message="Privilege escalation command (sudo / chmod 777) detected",
+                ))
+            if _PERSISTENCE_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=idx,
+                    rule="persistence-mechanism",
+                    message="Persistence mechanism (crontab / Registry Run / shell profile) detected",
+                ))
+
+            # Guard v3: Payload obfuscation
+            if _PWSH_ENCODED_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=idx,
+                    rule="powershell-encoded",
+                    message="PowerShell -EncodedCommand/-enc execution detected",
+                ))
+            if _HEX_OBFUSCATION_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=idx,
+                    rule="hex-obfuscation",
+                    message="Long hex-escaped payload sequence detected",
+                ))
+            if _DYNAMIC_EVAL_RE.search(line):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=idx,
+                    rule="dynamic-eval",
+                    message="Dynamic eval/exec on decoded payload detected",
+                ))
+
         findings.extend(_audit_html_comments(text, rel_name))
         findings.extend(_audit_frontmatter_capabilities(text, rel_name))
 
+    skillspector_status = "disabled"
+    if with_skillspector:
+        ext_findings, skillspector_status = _run_skillspector_adapter(skills_dir)
+        findings.extend(ext_findings)
+
+    # Compute deterministic SHA-256 fingerprints
+    for f in findings:
+        lines_for_file = file_lines_cache.get(f.file, [])
+        line_text = lines_for_file[f.line - 1] if 1 <= f.line <= len(lines_for_file) else f.message
+        f.fingerprint = compute_finding_fingerprint(f.rule, f.file, line_text)
+
+    if save_baseline_path is not None:
+        baseline_payload = {
+            "version": 1,
+            "fingerprints": sorted({f.fingerprint for f in findings}),
+        }
+        write_text_utf8(save_baseline_path, json.dumps(baseline_payload, indent=2) + "\n")
+
+    suppressed_count = 0
+    if baseline_path is not None and baseline_path.exists():
+        raw_base = json.loads(read_text_utf8(baseline_path))
+        known = set(raw_base if isinstance(raw_base, list) else raw_base.get("fingerprints", []))
+        active_findings: List[GuardFinding] = []
+        for f in findings:
+            if f.fingerprint in known:
+                suppressed_count += 1
+            else:
+                active_findings.append(f)
+        findings = active_findings
+
     high_count = sum(1 for f in findings if f.severity == "HIGH")
     warn_count = sum(1 for f in findings if f.severity == "WARN")
+    risk_score = min(100, high_count * 35 + warn_count * 12)
+    verdict = "SAFE" if risk_score == 0 else ("REVIEW" if risk_score <= 34 else "BLOCK")
+
     return {
         "stage": "guard",
         "files_scanned": len(files),
         "high_count": high_count,
         "warn_count": warn_count,
+        "suppressed_count": suppressed_count,
+        "risk_score": risk_score,
+        "verdict": verdict,
         "passed": high_count == 0,
+        "skillspector_status": skillspector_status,
         "fixed_files": fixed_files,
         "total_chars_removed": total_chars_removed,
         "findings": [f.to_dict() for f in findings],
@@ -1227,8 +1462,13 @@ def run_sync(
 # ---------------------------------------------------------------------------
 
 def _print_human_guard(res: Dict[str, object]) -> None:
+    suppressed = int(res.get("suppressed_count", 0))  # type: ignore[arg-type]
+    supp_note = f", {suppressed} suppressed" if suppressed else ""
     print(f"[guard] Scanned {res['files_scanned']} file(s): "
-          f"{res['high_count']} HIGH, {res['warn_count']} WARN")
+          f"{res['high_count']} HIGH, {res['warn_count']} WARN{supp_note} | "
+          f"Risk: {res['risk_score']}/100 ({res['verdict']})")
+    if res.get("skillspector_status") == "not_installed":
+        print("  - [info] skillspector not found on PATH; continuing with built-in zero-dependency scan.")
     if res.get("total_chars_removed", 0):
         print(f"  - [fix] Stripped {res['total_chars_removed']} hidden Unicode character(s) "
               f"across {len(res.get('fixed_files', []))} file(s)")  # type: ignore[arg-type]
@@ -1283,9 +1523,13 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--targets", nargs="+", default=list(DEFAULT_TARGETS), help="Sync target files")
     common.add_argument("--force", action="store_true", help="Continue run even if guard finds HIGH issues")
     common.add_argument("--fix", action="store_true", help="Strip hidden Unicode characters in-place during guard")
+    common.add_argument("--baseline", default=None, help="Path to baseline JSON to suppress known guard findings")
+    common.add_argument("--save-baseline", default=None, help="Write current guard finding fingerprints to baseline JSON")
+    common.add_argument("--with-skillspector", action="store_true", help="Optionally merge findings from skillspector CLI if installed")
     common.add_argument("--split-budget", action="store_true", help="Split overflow blocks into references/examples.md when over --budget")
     common.add_argument("--dry-run", action="store_true", help="Preview actions without writing files")
-    common.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output")
+    common.add_argument("--format", choices=["text", "json", "sarif"], default="text", dest="output_format", help="Output format")
+    common.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output (alias for --format json)")
 
     parser = argparse.ArgumentParser(
         prog="skill_pipeline.py",
@@ -1318,9 +1562,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not source_path.is_absolute():
         source_path = (root_dir / source_path).resolve()
 
+    output_format = "json" if args.json_output else args.output_format
+    baseline_path = pathlib.Path(args.baseline).resolve() if args.baseline else None
+    save_baseline_path = pathlib.Path(args.save_baseline).resolve() if args.save_baseline else None
+
     if args.command == "guard":
-        res = run_guard(skills_dir, out_dir=out_dir, fix=args.fix)
-        if args.json_output:
+        res = run_guard(
+            skills_dir,
+            out_dir=out_dir,
+            fix=args.fix,
+            baseline_path=baseline_path,
+            save_baseline_path=save_baseline_path,
+            with_skillspector=args.with_skillspector,
+        )
+        if output_format == "sarif":
+            print(json.dumps(build_sarif(res), indent=2))
+        elif output_format == "json":
             print(json.dumps(res, indent=2))
         else:
             _print_human_guard(res)
@@ -1328,7 +1585,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "lint":
         res = run_lint(skills_dir, root_dir=root_dir, budget=args.budget, out_dir=out_dir)
-        if args.json_output:
+        if output_format == "json":
             print(json.dumps(res, indent=2))
         else:
             _print_human_lint(res)
@@ -1344,7 +1601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             budget=args.budget,
             split_budget=args.split_budget,
         )
-        if args.json_output:
+        if output_format == "json":
             print(json.dumps(res, indent=2))
         else:
             _print_human_distill(res)
@@ -1359,21 +1616,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 dry_run=args.dry_run,
             )
         except FileNotFoundError as exc:
-            if args.json_output:
+            if output_format == "json":
                 print(json.dumps({"stage": "sync", "error": str(exc)}, indent=2))
             else:
                 print(f"[sync] Error: {exc}", file=sys.stderr)
             return 1
-        if args.json_output:
+        if output_format == "json":
             print(json.dumps(res, indent=2))
         else:
             _print_human_sync(res)
         return 0
 
     if args.command == "run":
-        guard_res = run_guard(skills_dir, out_dir=out_dir, fix=args.fix)
+        guard_res = run_guard(
+            skills_dir,
+            out_dir=out_dir,
+            fix=args.fix,
+            baseline_path=baseline_path,
+            save_baseline_path=save_baseline_path,
+            with_skillspector=args.with_skillspector,
+        )
         if not guard_res["passed"] and not args.force:
-            if args.json_output:
+            if output_format == "sarif":
+                print(json.dumps(build_sarif(guard_res), indent=2))
+            elif output_format == "json":
                 print(json.dumps({"stages": [guard_res], "aborted": True}, indent=2))
             else:
                 _print_human_guard(guard_res)
@@ -1410,7 +1676,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 dry_run=args.dry_run,
             )
 
-        if args.json_output:
+        if output_format == "json":
             print(json.dumps({
                 "stages": [guard_res, lint_res, distill_res, sync_res],
                 "aborted": False,

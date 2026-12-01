@@ -18,6 +18,14 @@ inputs:
     description: "Python version to use"
     required: false
     default: "3.12"
+  format:
+    description: "Guard output format (text, json, or sarif)"
+    required: false
+    default: "text"
+  sarif-file:
+    description: "Optional file path to write SARIF output when format is sarif"
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -29,7 +37,12 @@ runs:
 
     - name: Run skill-pipeline guard
       shell: bash
-      run: python "${{ github.action_path }}/skill_pipeline.py" guard --skills-dir "${{ inputs.skills-dir }}"
+      run: |
+        if [ "${{ inputs.format }}" = "sarif" ] && [ -n "${{ inputs.sarif-file }}" ]; then
+          python "${{ github.action_path }}/skill_pipeline.py" guard --skills-dir "${{ inputs.skills-dir }}" --format sarif > "${{ inputs.sarif-file }}"
+        else
+          python "${{ github.action_path }}/skill_pipeline.py" guard --skills-dir "${{ inputs.skills-dir }}" --format "${{ inputs.format }}"
+        fi
 
     - name: Run skill-pipeline lint
       shell: bash
