@@ -178,6 +178,7 @@ class RuleItem:
     polarity: str  # "POS", "NEG", "NEU"
     keywords: Set[str]
     identifiers: List[str]
+    skill_name: str = ""
 
 
 @dataclasses.dataclass
@@ -207,6 +208,7 @@ class DistillCluster:
     synthesized: str
     sources: List[Tuple[str, int, str]]
     polarity: str
+    skill_names: List[str] = dataclasses.field(default_factory=list)
 
 
 def read_text_utf8(path: pathlib.Path) -> str:
@@ -603,22 +605,64 @@ def run_guard(
 # Stage 2: lint
 # ---------------------------------------------------------------------------
 
-def _is_local_path_candidate(token: str) -> bool:
-    """Return True if a backticked token looks like a local file/directory path."""
+_SLASH_COMMAND_RE = re.compile(r"^/[a-zA-Z0-9_.-]+$")
+_LINE_ANCHOR_SUFFIX_RE = re.compile(r"(?::L?\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", re.IGNORECASE)
+_ENV_OR_HOME_PREFIXES = ("~/", "$home/", "%appdata%", "%userprofile%", "%localappdata%")
+
+
+def _extract_frontmatter_name(text: str) -> Optional[str]:
+    """Extract `name:` from leading YAML frontmatter if present."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    for idx in range(1, len(lines)):
+        stripped = lines[idx].strip()
+        if stripped == "---":
+            break
+        match = re.match(r"^name\s*:\s*(.+)$", stripped, re.IGNORECASE)
+        if match:
+            val = match.group(1).strip().strip("\"'")
+            if val:
+                return val
+    return None
+
+
+def extract_candidate_paths(token: str) -> Optional[str]:
+    """Return normalized local path if token is a filesystem path, else None."""
     s = token.strip()
     if not s or " " in s or "\t" in s:
-        return False
-    if s.startswith(("http://", "https://", "mailto:", "--", "-", "$", "<", "{", "U+", "<!--")):
-        return False
+        return None
+    s_lower = s.lower()
+    if s_lower.startswith(("http://", "https://", "mailto:", "--", "-", "$", "<", "{", "u+", "<!--")):
+        if s_lower.startswith("$home/"):
+            return None
+        return None
+    if s_lower.startswith(_ENV_OR_HOME_PREFIXES):
+        return None
     if any(ch in s for ch in ("*", "?", "<", ">", "{", "}", "|", "=", "(", ")")):
-        return False
+        return None
     if s.startswith("/") and len(s) == 1:
-        return False
-    if "/" in s or "\\" in s:
-        return True
-    if _PATH_EXT_RE.search(s):
-        return True
-    return False
+        return None
+
+    # Ignore single-segment slash commands (e.g. /ponytail, /plugin, /reload-plugins) without file extension
+    if _SLASH_COMMAND_RE.match(s) and not _PATH_EXT_RE.search(s):
+        return None
+
+    # Strip trailing line/anchor suffixes before checking extension or existence
+    cleaned = _LINE_ANCHOR_SUFFIX_RE.sub("", s)
+    if not cleaned:
+        return None
+
+    if "/" in cleaned or "\\" in cleaned:
+        return cleaned
+    if _PATH_EXT_RE.search(cleaned):
+        return cleaned
+    return None
+
+
+def _is_local_path_candidate(token: str) -> bool:
+    """Return True if a backticked token looks like a local file/directory path."""
+    return extract_candidate_paths(token) is not None
 
 
 def parse_rules_and_blocks(
@@ -628,6 +672,7 @@ def parse_rules_and_blocks(
     """Parse rules, fenced code blocks, and backticked path candidates from a file."""
     rel_name = _display_path(file_path, skills_dir)
     raw_text = read_text_utf8(file_path)
+    skill_name = _extract_frontmatter_name(raw_text) or file_path.parent.name or rel_name
     body, line_offset = strip_frontmatter(raw_text)
     lines = body.splitlines()
 
@@ -665,8 +710,9 @@ def parse_rules_and_blocks(
 
         # Collect backticked path candidates outside fenced code blocks
         for span in _BACKTICK_SPAN_RE.findall(line):
-            if _is_local_path_candidate(span):
-                path_candidates.append((idx, span.strip()))
+            cleaned_path = extract_candidate_paths(span)
+            if cleaned_path is not None:
+                path_candidates.append((idx, cleaned_path))
 
         if not stripped or stripped.startswith(("#", ">", "<!--", "---", "***")):
             continue
@@ -693,6 +739,7 @@ def parse_rules_and_blocks(
             polarity=polarity,
             keywords=keywords,
             identifiers=identifiers,
+            skill_name=skill_name,
         ))
 
     return rules, code_blocks, path_candidates
@@ -886,11 +933,42 @@ def run_distill(
     for cluster in clusters:
         synthesized = _synthesize_cluster(cluster)
         sources = [(r.file, r.line, r.text) for r in cluster]
+        cluster_skill_names = sorted({r.skill_name for r in cluster if r.skill_name})
         distilled_clusters.append(DistillCluster(
             synthesized=synthesized,
             sources=sources,
             polarity=cluster[0].polarity,
+            skill_names=cluster_skill_names,
         ))
+
+    distinct_skill_names = {r.skill_name for r in all_rules if r.skill_name}
+    multi_skill = len(distinct_skill_names) > 1
+
+    # Build distilled rule section lines
+    rule_section_lines: List[str] = []
+    if multi_skill:
+        shared_clusters = [dc for dc in distilled_clusters if len(dc.skill_names) > 1]
+        specific_clusters = [dc for dc in distilled_clusters if len(dc.skill_names) <= 1]
+        if shared_clusters:
+            rule_section_lines.extend(["## Shared Rules", ""])
+            for dc in shared_clusters:
+                rule_section_lines.append(f"- {dc.synthesized}")
+            rule_section_lines.append("")
+        if specific_clusters:
+            grouped: Dict[str, List[DistillCluster]] = {}
+            for dc in specific_clusters:
+                sname = dc.skill_names[0] if dc.skill_names else "general"
+                grouped.setdefault(sname, []).append(dc)
+            rule_section_lines.extend(["## Skill-Specific Rules", ""])
+            for sname in sorted(grouped):
+                rule_section_lines.extend([f"### {sname}", ""])
+                for dc in grouped[sname]:
+                    rule_section_lines.append(f"- {dc.synthesized}")
+                rule_section_lines.append("")
+    else:
+        rule_section_lines.extend(["## Distilled Rules", ""])
+        for dc in distilled_clusters:
+            rule_section_lines.append(f"- {dc.synthesized}")
 
     # Build distilled SKILL.md
     skill_lines: List[str] = [
@@ -901,11 +979,7 @@ def run_distill(
         "",
         f"# {name}",
         "",
-        "## Distilled Rules",
-        "",
-    ]
-    for dc in distilled_clusters:
-        skill_lines.append(f"- {dc.synthesized}")
+    ] + rule_section_lines
 
     if unique_blocks:
         skill_lines.extend(["", "## Reference Code Blocks", ""])

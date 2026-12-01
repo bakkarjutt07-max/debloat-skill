@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skill-pipeline"
-version = "0.2.0"
+version = "0.2.1"
 description = "Zero-dependency 4-stage deterministic pipeline for AI agent skills & rules (Guard -> Lint -> Distill -> Sync)"
 readme = "README.md"
 requires-python = ">=3.10"

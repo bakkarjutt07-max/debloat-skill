@@ -348,7 +348,7 @@ class TestSkillPipeline(unittest.TestCase):
 
         pyproject_text = pyproject.read_text(encoding="utf-8")
         self.assertIn('name = "skill-pipeline"', pyproject_text)
-        self.assertIn('version = "0.2.0"', pyproject_text)
+        self.assertIn('version = "0.2.1"', pyproject_text)
         self.assertIn('skill-pipeline = "skill_pipeline:main"', pyproject_text)
 
         action_text = action.read_text(encoding="utf-8")
@@ -358,6 +358,43 @@ class TestSkillPipeline(unittest.TestCase):
         hooks_text = hooks.read_text(encoding="utf-8")
         self.assertIn("id: skill-pipeline-guard", hooks_text)
         self.assertIn("id: skill-pipeline-lint", hooks_text)
+
+    # 17. Slash-command exclusion, ~/ & env path exclusion, and :L40-52 suffix stripping
+    def test_lint_path_exclusions_and_line_anchor_stripping(self) -> None:
+        self._write("billing/close_day.py", "print('ok')\n")
+        self._write(
+            "skills/commands_and_paths.md",
+            "# Routing & Paths\n"
+            "- Invoke `/ponytail`, `/plugin`, or `/reload-plugins` as needed.\n"
+            "- Read `~/.config/ponytail/config.json` or `%APPDATA%\\ponytail\\config.json`.\n"
+            "- Inspect `billing/close_day.py:L40-52` and `billing/close_day.py:10` and `billing/close_day.py#L1`.\n"
+            "- Check `billing/missing_file.py:L10-20`.\n",
+        )
+        res = sp.run_lint(self.skills_dir, root_dir=self.root, out_dir=self.out_dir)
+        dead = [d["path"] for d in res["dead_paths"]]  # type: ignore[index]
+        self.assertEqual(dead, ["billing/missing_file.py"])
+
+    # 18. Multi-skill distill preserves distinct skill names and groups shared rules
+    def test_distill_multi_skill_preserves_names_and_shared_rules(self) -> None:
+        self._write(
+            "skills/audit/SKILL.md",
+            "---\nname: ponytail-audit\ndescription: Audit\n---\n\n"
+            "- Always verify data flows end to end.\n"
+            "- Generate an audit report before exiting.\n",
+        )
+        self._write(
+            "skills/review/SKILL.md",
+            "---\nname: ponytail-review\ndescription: Review\n---\n\n"
+            "- Always verify data flows end to end.\n"
+            "- Check only the staged diff.\n",
+        )
+        res = sp.run_distill(self.skills_dir, out_dir=self.out_dir, threshold=0.55)
+        self.assertEqual(res["merged_clusters"], 1)
+        distilled_skill = (self.out_dir / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("## Shared Rules", distilled_skill)
+        self.assertIn("## Skill-Specific Rules", distilled_skill)
+        self.assertIn("### ponytail-audit", distilled_skill)
+        self.assertIn("### ponytail-review", distilled_skill)
 
 
 if __name__ == "__main__":
