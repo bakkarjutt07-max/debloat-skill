@@ -1,0 +1,36 @@
+name: "skill-pipeline"
+description: "Zero-dependency 4-stage deterministic pipeline for AI agent skills & rules (Guard -> Lint -> Distill -> Sync)"
+
+inputs:
+  skills-dir:
+    description: "Directory containing skill .md files"
+    required: false
+    default: "."
+  root:
+    description: "Project root for path checks and sync targets"
+    required: false
+    default: "."
+  budget:
+    description: "Token budget threshold for lint"
+    required: false
+    default: "4000"
+  python-version:
+    description: "Python version to use"
+    required: false
+    default: "3.12"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run skill-pipeline guard
+      shell: bash
+      run: python "${{ github.action_path }}/skill_pipeline.py" guard --skills-dir "${{ inputs.skills-dir }}"
+
+    - name: Run skill-pipeline lint
+      shell: bash
+      run: python "${{ github.action_path }}/skill_pipeline.py" lint --skills-dir "${{ inputs.skills-dir }}" --root "${{ inputs.root }}" --budget "${{ inputs.budget }}"

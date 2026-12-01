@@ -25,5 +25,12 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -v
 
-      - name: Run skill-pipeline guard self-check
-        run: python skill_pipeline.py guard --skills-dir .
+      - name: Verify zero-dependency package install & CLI
+        run: |
+          pip install --no-build-isolation --no-deps .
+          skill-pipeline --help
+
+      - name: Run skill-pipeline dogfooding checks
+        run: |
+          skill-pipeline guard --skills-dir .
+          skill-pipeline lint --skills-dir . --root .

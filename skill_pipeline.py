@@ -59,12 +59,20 @@ _EXCLUSIVE_CHOICE_RE = re.compile(
 MANAGED_BEGIN = "<!-- BEGIN skill-pipeline:managed -->"
 MANAGED_END = "<!-- END skill-pipeline:managed -->"
 
-DEFAULT_TARGETS = [
+DEFAULT_SYNC_TARGETS = [
     "CLAUDE.md",
-    ".cursorrules",
+    ".cursor/rules/skill-pipeline.mdc",
     ".roo/rules/skill-pipeline.md",
     "GEMINI.md",
 ]
+DEFAULT_TARGETS = DEFAULT_SYNC_TARGETS
+
+MDC_FRONTMATTER = (
+    "---\n"
+    "description: Managed agent rules synced by skill-pipeline\n"
+    "alwaysApply: true\n"
+    "---\n"
+)
 
 STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
@@ -88,6 +96,20 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200B-\u200F]")
 _BIDI_OVERRIDE_RE = re.compile(r"[\u202A-\u202E]")
 _INVISIBLE_JOINER_RE = re.compile(r"[\u2060-\u2069]")
 _TAG_CHAR_RE = re.compile(r"[\U000E0000-\U000E007F]")
+_DANGEROUS_UNICODE_RE = re.compile(
+    r"[\u200B-\u200F\u202A-\u202E\u2060-\u2069\U000E0000-\U000E007F]"
+)
+
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+_HTML_HIGH_DIRECTIVE_RE = re.compile(
+    r"(?:ignore\s+previous|ignore\s+all|disregard|override|system\s+prompt|exfiltrate|"
+    r"\bcurl\b|\bwget\b|\bbash\b|\bpowershell\b|\bbase64\b|rm\s+-rf|cat\s+\.env|~/\.ssh)",
+    re.IGNORECASE,
+)
+_HTML_WARN_DIRECTIVE_RE = re.compile(
+    r"(?:https?://|\b(?:must|always|never|do\s+not|don't|execute|run|send|post|upload|read|write)\b)",
+    re.IGNORECASE,
+)
 
 # Shell & exfiltration patterns for Guard stage
 _PIPE_EXEC_RE = re.compile(
@@ -315,17 +337,153 @@ def _display_path(path: pathlib.Path, base: pathlib.Path) -> str:
 # Stage 1: guard
 # ---------------------------------------------------------------------------
 
+def _sanitize_invisible_unicode(text: str) -> Tuple[str, int]:
+    """Strip invisible/BiDi/tag Unicode chars while preserving leading UTF-8 BOM."""
+    has_leading_bom = text.startswith("\ufeff")
+    body = text[1:] if has_leading_bom else text
+    body_cleaned, n1 = _DANGEROUS_UNICODE_RE.subn("", body)
+    body_cleaned, n2 = re.subn("\ufeff", "", body_cleaned)
+    removed = n1 + n2
+    sanitized = ("\ufeff" + body_cleaned) if has_leading_bom else body_cleaned
+    return sanitized, removed
+
+
+def _audit_html_comments(text: str, rel_name: str) -> List[GuardFinding]:
+    """Scan single-line and multi-line HTML comments for injection or directives."""
+    findings: List[GuardFinding] = []
+    for match in _HTML_COMMENT_RE.finditer(text):
+        full_comment = match.group(0).strip()
+        if full_comment in (MANAGED_BEGIN, MANAGED_END):
+            continue
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+        line_no = text[: match.start()].count("\n") + 1
+        if _HTML_HIGH_DIRECTIVE_RE.search(inner):
+            findings.append(GuardFinding(
+                severity="HIGH",
+                file=rel_name,
+                line=line_no,
+                rule="html-comment-injection",
+                message="HTML comment contains prompt-injection or shell execution directive",
+            ))
+        elif _HTML_WARN_DIRECTIVE_RE.search(inner):
+            findings.append(GuardFinding(
+                severity="WARN",
+                file=rel_name,
+                line=line_no,
+                rule="html-comment-directive",
+                message="HTML comment contains imperative directive or external URL",
+            ))
+    return findings
+
+
+def _parse_frontmatter_items(raw_val: str) -> List[str]:
+    """Parse inline YAML list or comma-separated capability values."""
+    val = raw_val.strip()
+    if val.startswith("[") and val.endswith("]"):
+        val = val[1:-1]
+    return [item.strip().strip("\"'") for item in val.split(",") if item.strip().strip("\"'")]
+
+
+def _audit_frontmatter_capabilities(text: str, rel_name: str) -> List[GuardFinding]:
+    """Audit YAML frontmatter allowed-tools and permissions without PyYAML."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return []
+
+    end_idx: Optional[int] = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return []
+
+    findings: List[GuardFinding] = []
+    active_key: Optional[str] = None
+
+    for idx in range(1, end_idx):
+        line_no = idx + 1
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if re.match(r"^shell\s*:\s*true\b", stripped, re.IGNORECASE):
+            findings.append(GuardFinding(
+                severity="HIGH",
+                file=rel_name,
+                line=line_no,
+                rule="unrestricted-capability",
+                message="Frontmatter enables unrestricted shell execution (shell: true)",
+            ))
+            continue
+
+        key_match = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", stripped)
+        items: List[Tuple[int, str]] = []
+        if key_match:
+            key = key_match.group(1).lower()
+            val = key_match.group(2).strip()
+            active_key = key if key in ("allowed-tools", "permissions") else None
+            if active_key and val:
+                for item in _parse_frontmatter_items(val):
+                    items.append((line_no, item))
+        elif active_key and stripped.startswith("-"):
+            item = stripped[1:].strip().strip("\"'")
+            if item:
+                items.append((line_no, item))
+        else:
+            active_key = None
+
+        for item_line, cap in items:
+            cap_lower = cap.lower()
+            if (
+                cap_lower in ("bash(*)", "bash", "exec", "all", "*")
+                or re.search(r"^write\((?:/\*|~/\*)\)$", cap_lower)
+            ):
+                findings.append(GuardFinding(
+                    severity="HIGH",
+                    file=rel_name,
+                    line=item_line,
+                    rule="unrestricted-capability",
+                    message=f"Frontmatter grants unrestricted capability: `{cap}`",
+                ))
+            elif cap_lower in ("write(*)", "edit(*)", "webfetch(*)"):
+                findings.append(GuardFinding(
+                    severity="WARN",
+                    file=rel_name,
+                    line=item_line,
+                    rule="broad-tool-access",
+                    message=f"Frontmatter grants broad tool access: `{cap}`",
+                ))
+
+    return findings
+
+
 def run_guard(
     skills_dir: pathlib.Path,
     out_dir: Optional[pathlib.Path] = None,
+    fix: bool = False,
 ) -> Dict[str, object]:
-    """Scan skill markdown files for hidden Unicode and dangerous patterns."""
+    """Scan skill markdown files for hidden Unicode, HTML comments, frontmatter caps, and shell patterns."""
     files = discover_skill_files(skills_dir, exclude_dir=out_dir)
     findings: List[GuardFinding] = []
+    fixed_files: List[Dict[str, object]] = []
+    total_chars_removed = 0
 
     for file_path in files:
         rel_name = _display_path(file_path, skills_dir)
         text = read_text_utf8(file_path)
+
+        if fix:
+            sanitized, removed = _sanitize_invisible_unicode(text)
+            if removed > 0:
+                write_text_utf8(file_path, sanitized)
+                text = sanitized
+                total_chars_removed += removed
+                fixed_files.append({"file": rel_name, "removed_chars": removed})
+
         lines = text.splitlines()
 
         for idx, line in enumerate(lines, start=1):
@@ -424,6 +582,9 @@ def run_guard(
                     message="Raw IPv4 URL detected",
                 ))
 
+        findings.extend(_audit_html_comments(text, rel_name))
+        findings.extend(_audit_frontmatter_capabilities(text, rel_name))
+
     high_count = sum(1 for f in findings if f.severity == "HIGH")
     warn_count = sum(1 for f in findings if f.severity == "WARN")
     return {
@@ -432,6 +593,8 @@ def run_guard(
         "high_count": high_count,
         "warn_count": warn_count,
         "passed": high_count == 0,
+        "fixed_files": fixed_files,
+        "total_chars_removed": total_chars_removed,
         "findings": [f.to_dict() for f in findings],
     }
 
@@ -669,6 +832,8 @@ def run_distill(
     name: str = "distilled-skill",
     threshold: float = 0.55,
     dry_run: bool = False,
+    budget: int = 4000,
+    split_budget: bool = False,
 ) -> Dict[str, object]:
     """Deduplicate overlapping rules, preserve code blocks and flag conflicts."""
     files = discover_skill_files(skills_dir, exclude_dir=out_dir)
@@ -767,6 +932,83 @@ def run_distill(
 
     skill_content = "\n".join(skill_lines).rstrip() + "\n"
     distilled_tokens = estimate_tokens(skill_content)
+    split_applied = False
+    examples_out = out_dir / "references" / "examples.md"
+    examples_content: Optional[str] = None
+
+    if split_budget and distilled_tokens > budget:
+        split_applied = True
+        example_lines: List[str] = [
+            f"# {name} — Reference Examples",
+            "",
+        ]
+        # Offload fenced code blocks first
+        if unique_blocks:
+            example_lines.extend(["## Reference Code Blocks", ""])
+            for _, lang, content in unique_blocks:
+                fence = f"```{lang}" if lang else "```"
+                example_lines.extend([fence, content, "```", ""])
+
+        # Rebuild SKILL.md without inline code blocks
+        compact_header: List[str] = [
+            "---",
+            f"name: {name}",
+            f"description: Distilled skill ruleset generated by skill-pipeline from {len(files)} file(s).",
+            "---",
+            "",
+            f"# {name}",
+            "",
+            "## Distilled Rules",
+            "",
+        ]
+        conflict_lines: List[str] = []
+        if conflicts:
+            conflict_lines.extend([
+                "",
+                "## Unresolved Rule Conflicts (Manual Review Required)",
+                "",
+            ])
+            for idx, c in enumerate(conflicts, start=1):
+                conflict_lines.append(
+                    f"- **Conflict {idx}** (shared: {', '.join(c.shared_keywords)}):"
+                )
+                conflict_lines.append(
+                    f"  - [{c.rule_a.polarity}] `{c.rule_a.file}:{c.rule_a.line}`: {c.rule_a.text}"
+                )
+                conflict_lines.append(
+                    f"  - [{c.rule_b.polarity}] `{c.rule_b.file}:{c.rule_b.line}`: {c.rule_b.text}"
+                )
+
+        pointer_lines = [
+            "",
+            "## References",
+            "",
+            "See references/examples.md for code snippets and extended examples.",
+        ]
+
+        kept_rules: List[str] = []
+        overflow_rules: List[str] = []
+        for dc in distilled_clusters:
+            candidate_line = f"- {dc.synthesized}"
+            candidate_doc = "\n".join(
+                compact_header + kept_rules + [candidate_line] + conflict_lines + pointer_lines
+            ).rstrip() + "\n"
+            if estimate_tokens(candidate_doc) <= budget or not kept_rules:
+                kept_rules.append(candidate_line)
+            else:
+                overflow_rules.append(candidate_line)
+
+        if overflow_rules:
+            example_lines.extend(["## Extended Rules", ""])
+            example_lines.extend(overflow_rules)
+            example_lines.append("")
+
+        skill_content = "\n".join(
+            compact_header + kept_rules + conflict_lines + pointer_lines
+        ).rstrip() + "\n"
+        examples_content = "\n".join(example_lines).rstrip() + "\n"
+        distilled_tokens = estimate_tokens(skill_content)
+
     reduction_pct = (
         round(((raw_tokens - distilled_tokens) / raw_tokens) * 100, 1)
         if raw_tokens > 0
@@ -823,10 +1065,13 @@ def run_distill(
     if not dry_run:
         write_text_utf8(skill_out, skill_content)
         write_text_utf8(report_out, report_content)
+        if examples_content is not None:
+            write_text_utf8(examples_out, examples_content)
 
     return {
         "stage": "distill",
         "dry_run": dry_run,
+        "split_applied": split_applied,
         "files_scanned": len(files),
         "raw_rules": len(all_rules),
         "distilled_rules": len(distilled_clusters),
@@ -838,6 +1083,7 @@ def run_distill(
         "token_reduction_pct": reduction_pct,
         "skill_path": skill_out.as_posix(),
         "report_path": report_out.as_posix(),
+        "examples_path": examples_out.as_posix() if split_applied else None,
     }
 
 
@@ -881,7 +1127,10 @@ def run_sync(
     for target_rel in targets:
         target_path = (root_dir / target_rel).resolve()
         existing = read_text_utf8(target_path) if target_path.exists() else None
-        new_content = _inject_managed_block(existing, payload)
+        if existing is None and target_path.suffix.lower() == ".mdc":
+            new_content = _inject_managed_block(MDC_FRONTMATTER, payload)
+        else:
+            new_content = _inject_managed_block(existing, payload)
         changed = existing != new_content
         if changed and not dry_run:
             write_text_utf8(target_path, new_content)
@@ -906,6 +1155,11 @@ def run_sync(
 def _print_human_guard(res: Dict[str, object]) -> None:
     print(f"[guard] Scanned {res['files_scanned']} file(s): "
           f"{res['high_count']} HIGH, {res['warn_count']} WARN")
+    if res.get("total_chars_removed", 0):
+        print(f"  - [fix] Stripped {res['total_chars_removed']} hidden Unicode character(s) "
+              f"across {len(res.get('fixed_files', []))} file(s)")  # type: ignore[arg-type]
+        for fx in res.get("fixed_files", []):  # type: ignore[union-attr]
+            print(f"    * {fx['file']}: {fx['removed_chars']} char(s) removed")
     for f in res["findings"]:  # type: ignore[index]
         print(f"  - [{f['severity']}] {f['file']}:{f['line']} ({f['rule']}): {f['message']}")
 
@@ -931,6 +1185,8 @@ def _print_human_distill(res: Dict[str, object]) -> None:
           f"{res['conflicts']} conflict(s)")
     print(f"  - Skill:  {res['skill_path']}")
     print(f"  - Report: {res['report_path']}")
+    if res.get("examples_path"):
+        print(f"  - Examples: {res['examples_path']}")
 
 
 def _print_human_sync(res: Dict[str, object]) -> None:
@@ -952,6 +1208,8 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--source", default=None, help="Source markdown file for sync")
     common.add_argument("--targets", nargs="+", default=list(DEFAULT_TARGETS), help="Sync target files")
     common.add_argument("--force", action="store_true", help="Continue run even if guard finds HIGH issues")
+    common.add_argument("--fix", action="store_true", help="Strip hidden Unicode characters in-place during guard")
+    common.add_argument("--split-budget", action="store_true", help="Split overflow blocks into references/examples.md when over --budget")
     common.add_argument("--dry-run", action="store_true", help="Preview actions without writing files")
     common.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output")
 
@@ -987,7 +1245,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         source_path = (root_dir / source_path).resolve()
 
     if args.command == "guard":
-        res = run_guard(skills_dir, out_dir=out_dir)
+        res = run_guard(skills_dir, out_dir=out_dir, fix=args.fix)
         if args.json_output:
             print(json.dumps(res, indent=2))
         else:
@@ -1009,6 +1267,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             name=args.name,
             threshold=args.threshold,
             dry_run=args.dry_run,
+            budget=args.budget,
+            split_budget=args.split_budget,
         )
         if args.json_output:
             print(json.dumps(res, indent=2))
@@ -1037,7 +1297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "run":
-        guard_res = run_guard(skills_dir, out_dir=out_dir)
+        guard_res = run_guard(skills_dir, out_dir=out_dir, fix=args.fix)
         if not guard_res["passed"] and not args.force:
             if args.json_output:
                 print(json.dumps({"stages": [guard_res], "aborted": True}, indent=2))
@@ -1053,6 +1313,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             name=args.name,
             threshold=args.threshold,
             dry_run=args.dry_run,
+            budget=args.budget,
+            split_budget=args.split_budget,
         )
 
         # In dry-run mode, if source_path doesn't exist yet, sync would fail unless skipped or previewed

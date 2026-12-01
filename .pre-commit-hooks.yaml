@@ -1,0 +1,13 @@
+- id: skill-pipeline-guard
+  name: Audit AI skills for prompt injections
+  entry: skill-pipeline guard --skills-dir .
+  language: python
+  types: [markdown]
+  pass_filenames: false
+
+- id: skill-pipeline-lint
+  name: Lint AI skills for dead paths and rule conflicts
+  entry: skill-pipeline lint --skills-dir . --root .
+  language: python
+  types: [markdown]
+  pass_filenames: false
