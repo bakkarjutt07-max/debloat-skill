@@ -64,5 +64,4 @@ python -m unittest discover -v
 
 ## License
 
-Licensed under the **PolyForm Noncommercial License 1.0.0** (Copyright (c) 2026 Abubakar Jutt).  
-You may freely use, modify, and share this software for any **noncommercial** purpose. Commercial sale, paid redistribution, or use in connection with any commercial product or service is strictly prohibited. See [LICENSE](LICENSE) for the full license text.
+Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**. See [LICENSE](LICENSE) for the full license text.
